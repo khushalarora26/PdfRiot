@@ -1,0 +1,8 @@
+// Cache only public static UI assets. Never cache uploaded or processed files.
+const CACHE='pdfriot-shell-v1';
+self.addEventListener('install',event=>event.waitUntil((async()=>{
+ const cache=await caches.open(CACHE);const response=await fetch('/',{cache:'reload'});if(!response.ok)throw Error('Cannot cache shell');const html=await response.clone().text();await cache.put('/',response);
+ const urls=[...html.matchAll(/(?:src|href)="(\/assets\/[^" ]+)"/g)].map(m=>m[1]);await cache.addAll([...new Set([...urls,'/logo.svg','/manifest.webmanifest','/icon-192.png','/icon-512.png'])]);await self.skipWaiting();
+})()));
+self.addEventListener('activate',event=>event.waitUntil((async()=>{for(const key of await caches.keys())if(key.startsWith('pdfriot-shell-')&&key!==CACHE)await caches.delete(key);await self.clients.claim();})()));
+self.addEventListener('fetch',event=>{const r=event.request,url=new URL(r.url);if(r.method!=='GET'||url.origin!==self.location.origin)return;if(r.mode==='navigate'){event.respondWith((async()=>{const cache=await caches.open(CACHE);try{const response=await fetch(r);if(response.ok)await cache.put('/',response.clone());return response;}catch{return (await cache.match('/'))||Response.error();}})());return;}if(!url.pathname.startsWith('/assets/')&&!url.pathname.startsWith('/pdfjs/')&&!['/logo.svg','/manifest.webmanifest','/icon-192.png','/icon-512.png'].includes(url.pathname))return;event.respondWith((async()=>{const cache=await caches.open(CACHE);const hit=await cache.match(r);if(hit)return hit;const response=await fetch(r);if(response.ok)await cache.put(r,response.clone());return response;})());});
