@@ -1,5 +1,5 @@
 // Cache only public static UI assets. Never cache uploaded or processed files.
-const CACHE='pdfriot-shell-v1';
+const CACHE='pdfriot-shell-v1.1';
 self.addEventListener('install',event=>event.waitUntil((async()=>{
  const cache=await caches.open(CACHE);const response=await fetch('/',{cache:'reload'});if(!response.ok)throw Error('Cannot cache shell');const html=await response.clone().text();await cache.put('/',response);
  const urls=[...html.matchAll(/(?:src|href)="(\/assets\/[^" ]+)"/g)].map(m=>m[1]);await cache.addAll([...new Set([...urls,'/logo.svg','/manifest.webmanifest','/icon-192.png','/icon-512.png'])]);await self.skipWaiting();

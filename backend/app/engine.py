@@ -1,6 +1,6 @@
 """Conversion worker. Every invocation runs in an isolated temporary job directory."""
 from __future__ import annotations
-import sys, json, os, subprocess, shutil, math, re, zipfile, html
+import sys, json, os, subprocess, shutil, math, re, zipfile, html, time
 from pathlib import Path
 from PIL import Image, ImageOps, ImageChops
 import fitz
@@ -41,25 +41,77 @@ def pdf_open(p):
     if len(d)>200: d.close();raise ConversionError('Server jobs support up to 200 PDF pages.')
     return d
 
-def gs_pdf(src,dst,preset,dpi=None):
+def gs_pdf(src,dst,preset,dpi=None,timeout=150):
     args=['gs','-q','-dSAFER','-dNOPAUSE','-dBATCH','-sDEVICE=pdfwrite','-dCompatibilityLevel=1.4',f'-dPDFSETTINGS=/{preset}','-dDetectDuplicateImages=true','-dNumRenderingThreads=1']
-    if dpi is not None: args += ['-dDownsampleColorImages=true','-dDownsampleGrayImages=true','-dDownsampleMonoImages=true',f'-dColorImageResolution={dpi}',f'-dGrayImageResolution={dpi}',f'-dMonoImageResolution={max(72,dpi*2)}']
-    run(args+[f'-sOutputFile={dst}',str(src)])
+    if dpi is not None: args += ['-dDownsampleColorImages=true','-dDownsampleGrayImages=true','-dDownsampleMonoImages=true',f'-dColorImageResolution={dpi}',f'-dGrayImageResolution={dpi}',f'-dMonoImageResolution={max(36,dpi*2)}','-dColorImageDownsampleThreshold=1.0','-dGrayImageDownsampleThreshold=1.0','-dMonoImageDownsampleThreshold=1.0']
+    run(args+[f'-sOutputFile={dst}',str(src)],timeout=timeout)
     with pdf_open(dst): pass
 
-def compress(src,dst,o,target=False):
-    with pdf_open(src): pass
-    if not target:
-        gs_pdf(src,dst,choice(o,'preset','ebook',{'screen','ebook','printer','prepress'}))
-        # If Ghostscript increased size, keep original instead of falsely reporting a reduction.
+def raster_compress(src,dst,dpi,quality,gray,deadline):
+    # Explicitly lossy: keeps visual pages and their sizes, not searchable text or interactive objects.
+    with pdf_open(src) as original, fitz.open() as result:
+        for page in original:
+            if time.monotonic()>=deadline:raise ConversionError('Compression time budget reached.')
+            rect=page.rect
+            scale=min(dpi/72,math.sqrt(4_000_000/max(1,rect.width*rect.height)))
+            pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),colorspace=fitz.csGRAY if gray else fitz.csRGB,alpha=False,annots=True)
+            jpeg=pix.tobytes('jpg',jpg_quality=quality);del pix
+            output=result.new_page(width=rect.width,height=rect.height)
+            output.insert_image(output.rect,stream=jpeg,keep_proportion=False)
+        result.save(dst,garbage=4,deflate=True,use_objstms=1)
+    with pdf_open(dst) as check:
+        if check.page_count!=original_count(src):raise ConversionError('Compressed PDF has a different page count.')
+
+def original_count(src):
+    with pdf_open(src) as doc:return len(doc)
+
+def compress(src,dst,o,target=False,deadline=None):
+    with pdf_open(src) as original:page_count=len(original)
+    preset=choice(o,'preset','ebook',{'screen','ebook','printer','prepress','aggressive'})
+    if not target and preset!='aggressive':
+        gs_pdf(src,dst,preset,timeout=max(1,min(150,deadline-time.monotonic())) if deadline else 150)
         if dst.stat().st_size>=src.stat().st_size: shutil.copyfile(src,dst)
         return
-    limit=number(o,'target_kb',500,1,50000,True)*1024
-    if src.stat().st_size<=limit: shutil.copyfile(src,dst);return
-    for preset,dpi in [('ebook',150),('screen',96),('screen',72),('screen',50),('screen',36)]:
-        gs_pdf(src,dst,preset,dpi)
-        if dst.stat().st_size<=limit:return
-    raise ConversionError('Target size cannot be reached with safe compression. Try a larger target.')
+    limit=number(o,'target_kb',500,1,50000,True)*1024 if target else 0
+    mode=choice(o,'mode','aggressive',{'aggressive','preserve'}) if target else 'aggressive'
+    # Always retain the best valid candidate, including the unchanged original.
+    shutil.copyfile(src,dst)
+    if target and dst.stat().st_size<=limit:return
+    deadline=deadline if deadline is not None else time.monotonic()+max(1,int(os.getenv('JOB_TIMEOUT_SECONDS','240'))-15)
+    candidate=dst.with_name(dst.stem+'.candidate.pdf')
+    def consider():
+        if not candidate.is_file():return
+        with pdf_open(candidate) as d:
+            if len(d)!=page_count:return
+        if candidate.stat().st_size<dst.stat().st_size:os.replace(candidate,dst)
+    try:
+        # Lossless structure cleanup first; never increase size.
+        if time.monotonic()<deadline:
+            try:
+                with pdf_open(src) as d:d.save(candidate,garbage=4,deflate=True,use_objstms=1)
+                consider()
+            except (ConversionError,RuntimeError,ValueError):pass
+            finally:candidate.unlink(missing_ok=True)
+        if target and dst.stat().st_size<=limit:return
+        stages=[('ebook',150),('screen',96),('screen',60),('screen',36)] if target else [('screen',96),('screen',48)]
+        for profile,dpi in stages:
+            remaining=deadline-time.monotonic()
+            if remaining<2:break
+            # Bound each pass so a slow document cannot consume the entire job budget.
+            timeout=min(45,remaining/2 if mode=='aggressive' else remaining)
+            try:
+                gs_pdf(src,candidate,profile,dpi,timeout=timeout);consider()
+            except ConversionError:pass
+            finally:candidate.unlink(missing_ok=True)
+            if target and dst.stat().st_size<=limit:return
+        if mode=='aggressive':
+            for dpi,quality,gray in [(72,35,False),(48,20,False),(36,12,True),(24,8,True)]:
+                if time.monotonic()>=deadline:break
+                try:raster_compress(src,candidate,dpi,quality,gray,deadline);consider()
+                except (ConversionError,RuntimeError,ValueError):pass
+                finally:candidate.unlink(missing_ok=True)
+                if target and dst.stat().st_size<=limit:return
+    finally:candidate.unlink(missing_ok=True)
 
 def remove_blank(src,dst,o):
     threshold=number(o,'threshold',.03,0,5)/100
@@ -276,9 +328,12 @@ def convert(id,files,folder,o):
     if id=='extract-images':return extract_images(files[0],folder)
     if id=='images-gif':dst=folder/'animation.gif';gif(files,dst,o);return [dst]
     outputs=[]
-    for src in files:
+    compression_deadline=time.monotonic()+max(1,int(os.getenv('JOB_TIMEOUT_SECONDS','240'))-15)
+    for i,src in enumerate(files):
         dst=folder/f'{src.stem}-{id}.{ "docx" if id=="pdf-word" else "ico" if id=="png-ico" else "pdf"}'
-        if id in {'compress-pdf','target-pdf'}:compress(src,dst,o,id=='target-pdf')
+        if id in {'compress-pdf','target-pdf'}:
+            deadline=time.monotonic()+max(1,(compression_deadline-time.monotonic())/(len(files)-i))
+            compress(src,dst,o,id=='target-pdf',deadline)
         elif id=='remove-blank':remove_blank(src,dst,o)
         elif id=='repair-pdf':repair(src,dst)
         elif id in {'word-pdf','excel-pdf','ppt-pdf'}:office(src,dst,work)
