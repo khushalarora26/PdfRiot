@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: pdfriot-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: MAX_UPLOAD_MB
+        value: "30"
+      - key: JOB_TIMEOUT_SECONDS
+        value: "240"

@@ -1,0 +1,3 @@
+import type {Settings} from './tools';
+const pdfIds=new Set(['merge-pdf','split-pdf','remove-pages','extract-pages','reorder-pages','rotate-pdf','crop-pdf','insert-pages','images-pdf','edit-pdf']);
+self.onmessage=async(e:MessageEvent<{id:string;files:File[];options:Settings}>)=>{const {id,files,options}=e.data;try{const progress=(p:number)=>self.postMessage({kind:'progress',progress:p});const out=pdfIds.has(id)?await (await import('./local-pdf')).runPdf(id,files,options,progress):await (await import('./local-image')).runImage(id,files,options,progress);self.postMessage({kind:'done',outputs:out},{transfer:out.map(o=>o.data)});}catch(e){self.postMessage({kind:'error',message:e instanceof Error?e.message:String(e)});}};

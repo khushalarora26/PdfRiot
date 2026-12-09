@@ -1,0 +1,32 @@
+name: PdfRiot checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+        env:
+          VITE_API_URL: https://pdfriot-api.onrender.com
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container
+        run: docker build -t pdfriot-api backend
+      - name: Smoke test container and engines
+        run: |
+          docker run --rm --user root -v "$PWD/backend/tests:/app/tests:ro" -v "$PWD/backend/requirements-dev.txt:/tmp/requirements-dev.txt:ro" --entrypoint sh pdfriot-api -c 'pip install -r /tmp/requirements-dev.txt && python -m pytest -q'

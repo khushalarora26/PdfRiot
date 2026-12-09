@@ -1,0 +1,27 @@
+import {PDFDocument,degrees,rgb,StandardFonts} from 'pdf-lib';
+import {crop,num,output,pageList,stem} from './shared';
+import type {Output} from './shared';
+import type {Settings} from './tools';
+async function load(file:File){return PDFDocument.load(await file.arrayBuffer());}
+async function save(doc:PDFDocument,name:string){return output(name,await doc.save(),'application/pdf');}
+async function subset(doc:PDFDocument,pages:number[],name:string){if(!pages.length)throw Error('At least one page must remain.');const out=await PDFDocument.create();(await out.copyPages(doc,pages)).forEach(p=>out.addPage(p));return save(out,name);}
+async function imageBytes(file:File){const bm=await createImageBitmap(file);try{if(bm.width*bm.height>24000000)throw Error('Image exceeds the 24 megapixel browser safety limit.');const c=new OffscreenCanvas(bm.width,bm.height),ctx=c.getContext('2d');if(!ctx)throw Error('Canvas is unavailable.');ctx.drawImage(bm,0,0);return new Uint8Array(await (await c.convertToBlob({type:'image/png'})).arrayBuffer());}finally{bm.close();}}
+export async function runPdf(id:string,files:File[],o:Settings,progress:(p:number)=>void):Promise<Output[]>{
+ const first=files[0],name=stem(first.name),all=[] as Output[];
+ if(id==='merge-pdf'||id==='images-pdf'){
+  const doc=await PDFDocument.create();for(let i=0;i<files.length;i++){if(id==='merge-pdf'){const f=await load(files[i]);(await doc.copyPages(f,f.getPageIndices())).forEach(p=>doc.addPage(p));}else{const im=await doc.embedPng(await imageBytes(files[i]));const m=num(o,'margin',18);let w=595.28,h=841.89;if(o.page_size==='Letter'){w=612;h=792;}if(o.page_size==='Original'){const scale=Math.min(1,12000/Math.max(im.width,im.height));w=im.width*scale+2*m;h=im.height*scale+2*m;}else if(im.width>im.height)[w,h]=[h,w];const scale=Math.min((w-2*m)/im.width,(h-2*m)/im.height);doc.addPage([w,h]).drawImage(im,{x:(w-im.width*scale)/2,y:(h-im.height*scale)/2,width:im.width*scale,height:im.height*scale});}progress((i+1)/files.length*.9);}
+  return [await save(doc,id==='merge-pdf'?'merged.pdf':'images.pdf')];
+ }
+ const doc=await load(first),count=doc.getPageCount(),indices=pageList(o.pages,count);
+ switch(id){
+ case 'split-pdf':{const ranges=String(o.ranges??'').trim();const sets=ranges?ranges.split(';').map(r=>pageList(r,count,false)):doc.getPageIndices().map(i=>[i]);if(sets.length>200)throw Error('Split at most 200 outputs per run.');for(let i=0;i<sets.length;i++){all.push(await subset(doc,sets[i],`${name}-part-${i+1}.pdf`));progress((i+1)/sets.length*.95);}return all;}
+ case 'remove-pages':if(!String(o.pages??'').trim())throw Error('Select pages to remove.');return [await subset(doc,doc.getPageIndices().filter(i=>!indices.includes(i)),`${name}-removed.pdf`)];
+ case 'extract-pages':return [await subset(doc,indices,`${name}-extracted.pdf`)];
+ case 'reorder-pages':{const order=pageList(o.order,count);if(order.length!==count)throw Error('Include every page exactly once.');return [await subset(doc,order,`${name}-reordered.pdf`)];}
+ case 'rotate-pdf':for(const i of indices){const p=doc.getPage(i);p.setRotation(degrees((p.getRotation().angle+num(o,'degrees',90))%360));}break;
+ case 'crop-pdf':for(const i of indices){const p=doc.getPage(i),r=p.getCropBox();const a=((p.getRotation().angle%360)+360)%360;const c=crop(o,a%180?r.height:r.width,a%180?r.width:r.height);let x=c.x,y=r.height-c.y-c.h,w=c.w,h=c.h;if(a===90){x=c.y;y=c.x;w=c.h;h=c.w;}else if(a===180){x=r.width-c.x-c.w;y=c.y;}else if(a===270){x=r.width-c.y-c.h;y=r.height-c.x-c.w;w=c.h;h=c.w;}p.setCropBox(r.x+x,r.y+y,w,h);}break;
+ case 'insert-pages':{let pos=num(o,'after',1);if(!Number.isInteger(pos)||pos<0||pos>count)throw Error(`Insertion position must be 0–${count}.`);if(files.length>1){for(const f of files.slice(1)){const d=await load(f);for(const p of await doc.copyPages(d,d.getPageIndices()))doc.insertPage(pos++,p);}}else{const size=doc.getPage(Math.max(0,pos-1)).getSize();for(let i=0;i<num(o,'blank_count',1);i++)doc.insertPage(pos++,[size.width,size.height]);}break;}
+ case 'edit-pdf':{const p=doc.getPage(num(o,'page',1)-1),r=p.getCropBox();if(p.getRotation().angle%360!==0)throw Error('Rotate this page to 0° before using the overlay editor.');const x=r.x+r.width*num(o,'x',10)/100,top=r.y+r.height*(1-num(o,'y',10)/100),w=r.width*num(o,'width',35)/100,h=r.height*num(o,'height',12)/100;if(num(o,'x',10)+num(o,'width',35)>100||num(o,'y',10)+num(o,'height',12)>100)throw Error('Overlay must fit within the page. Reduce width/height or change position.');const hex=String(o.color??'#111111');if(!/^#[0-9a-f]{6}$/i.test(hex))throw Error('Color must be a six-digit hex value, e.g. #111111.');const c=rgb(parseInt(hex.slice(1,3),16)/255,parseInt(hex.slice(3,5),16)/255,parseInt(hex.slice(5,7),16)/255);if(o.kind==='rectangle')p.drawRectangle({x,y:top-h,width:w,height:h,borderColor:c,borderWidth:2});else if(o.kind==='image'){if(files.length!==2)throw Error('Add exactly one overlay image after the PDF.');const im=await doc.embedPng(await imageBytes(files[1]));p.drawImage(im,{x,y:top-h,width:w,height:h});}else{const font=await doc.embedFont(StandardFonts.Helvetica);const size=num(o,'font_size',20);try{p.drawText(String(o.text??''),{x,y:top-size,size,font,color:c,maxWidth:Math.min(w,r.x+r.width-x)});}catch{throw Error('This editor uses Helvetica (Latin characters). Use an image overlay for other scripts.');}}break;}
+ default:throw Error('Unknown PDF operation.');}
+ progress(.95);return [await save(doc,`${name}-${id}.pdf`)];
+}
